@@ -1,0 +1,50 @@
+name: Update Staging Release Notes
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    if: startsWith(github.event.release.tag_name, 'stg-')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+      - name: Regenerate release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          PUBLISHED_AT: ${{ github.event.release.published_at }}
+        run: |
+          PREVIOUS_TAG=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r \
+            --arg published_at "$PUBLISHED_AT" --argjson release_id "$RELEASE_ID" \
+            '[.[][] | select(.draft == false and (.tag_name | startswith("stg-")) and .id != $release_id and .published_at != null and (.published_at < $published_at or (.published_at == $published_at and .id < $release_id)))] | sort_by(.published_at, .id) | last | .tag_name // empty')
+
+          if [[ -z "$PREVIOUS_TAG" ]]; then
+            echo "::error::Previous published staging release not found"
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "refs/tags/$PREVIOUS_TAG^{commit}" "refs/tags/$TAG_NAME^{commit}"; then
+            echo "::error::Previous staging tag $PREVIOUS_TAG is not an ancestor of $TAG_NAME"
+            exit 1
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$TAG_NAME" -f previous_tag_name="$PREVIOUS_TAG" \
+            --jq .body > "$RUNNER_TEMP/release-notes.md"
+          if [[ ! -s "$RUNNER_TEMP/release-notes.md" ]]; then
+            echo "::error::Generated release notes are empty"
+            exit 1
+          fi
+
+          gh release edit "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --repo "$GITHUB_REPOSITORY"
